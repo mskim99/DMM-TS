@@ -301,6 +301,7 @@ class DecoderBlock(nn.Module):
             nn.Dropout(resid_pdrop),
         )
 
+        self.proj = nn.Conv1d(n_channel, n_channel, 1)
         self.linear = nn.Linear(n_embd, n_feat)
 
     def forward(self, x, encoder_output, timestep, mask=None, label_emb=None, index_emb=None):
@@ -313,8 +314,9 @@ class DecoderBlock(nn.Module):
         x = x + a
         a, att = self.attn2(self.ln1_1(x, timestep), encoder_output, mask=mask)
         x = x + a
-        x = self.mainblock(x)
-        x = self.mlp(self.ln2(x))
+        x1 = self.proj(x)
+        x2 = self.mainblock(x1)
+        x = x + self.mlp(self.ln2(x2))
         return x
 
 

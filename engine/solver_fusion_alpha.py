@@ -20,6 +20,23 @@ def cycle(dl):
         for data in dl:
             yield data
 
+class MLPFusion(nn.Module):
+    def __init__(self, num_features):
+        super().__init__()
+        self.fusion_layer = nn.Sequential(
+            nn.Linear(num_features * 2, num_features),
+            nn.GELU(),
+            nn.Linear(num_features, num_features)
+        )
+        nn.init.constant_(self.fusion_layer[2].weight, 0)
+        nn.init.constant_(self.fusion_layer[2].bias, 0)
+
+    def forward(self, trend, seasonality):
+        # (B, L, C) -> (B, L, 2*C)
+        combined = torch.cat([trend, seasonality], dim=-1)
+        fused_output = self.fusion_layer(combined)
+        return fused_output
+
 class Trainer(object):
     def __init__(self, config, args, model_trend, model_season, dataloader, logger=None):
         super().__init__()
@@ -67,7 +84,8 @@ class Trainer(object):
         # -------------------------
         C = model_trend.feature_size   # or channel dimension
         self.fusion_alpha = nn.Parameter(torch.zeros(1, 1, C, device=self.device))
-        self.opt_fuse = Adam([self.fusion_alpha], lr=start_lr, betas=[0.9, 0.96])
+        self.fusion_mlp = MLPFusion(C).to(self.device)
+        self.opt_fuse = Adam(self.fusion_mlp.parameters(), lr=start_lr) #, betas=[0.9, 0.96])
 
     def save(self, milestone, verbose=False):
         if self.logger is not None and verbose:
@@ -81,6 +99,7 @@ class Trainer(object):
             'ema_season': self.ema_se.state_dict(),
             'opt_season': self.opt_se.state_dict(),
             'fusion_alpha': self.fusion_alpha.detach().cpu(),
+            'fusion_mlp': self.fusion_mlp.state_dict(),
             'opt_fuse': self.opt_fuse.state_dict(),
             'global_min': self.global_min.detach().cpu(),
             'global_max': self.global_max.detach().cpu(),
@@ -103,8 +122,10 @@ class Trainer(object):
         # [FUSION]
         if 'fusion_alpha' in data:
             self.fusion_alpha = nn.Parameter(data['fusion_alpha'].to(device))
+        if 'fusion_mlp' in data:
+            self.fusion_mlp.load_state_dict(data['fusion_mlp'])
         if 'opt_fuse' in data:
-            self.opt_fuse = Adam([self.fusion_alpha], lr=self.config['solver'].get('base_lr', 1.0e-4))
+            self.opt_fuse = Adam(self.fusion_mlp.parameters(), lr=self.config['solver'].get('base_lr', 1.0e-4))
             self.opt_fuse.load_state_dict(data['opt_fuse'])
         # [NEW] 전역 scaler 복원
         if 'global_min' in data and 'global_max' in data:
@@ -144,7 +165,7 @@ class Trainer(object):
 
         with tqdm(initial=step, total=self.train_num_steps) as pbar:
             while step < self.train_num_steps:
-                total_loss_tr, total_loss_se, total_loss_fuse, total_loss_lvar = 0., 0., 0., 0.
+                total_loss_total, total_loss_tr, total_loss_se, total_loss_fuse, total_loss_lvar = 0., 0., 0., 0., 0.
 
                 for _ in range(self.gradient_accumulate_every):
                     data = next(self.dl)
@@ -155,17 +176,19 @@ class Trainer(object):
                     def norm_feat(z, zmin, zmax):
                         return 2. * (z - zmin) / (zmax - zmin) - 1.
 
-                    data_trend_n = norm_feat(data_trend, self.global_min, self.global_max)
-                    data_season_n = norm_feat(data_season, self.global_min, self.global_max)
-                    x_gt_n = norm_feat(x_gt, self.global_min, self.global_max)
+                    data_trend_n = norm_feat(data_trend, self.global_min, self.global_max) * 0.5
+                    data_season_n = norm_feat(data_season, self.global_min, self.global_max) * 0.5
+                    x_gt_n = norm_feat(x_gt - self.global_min, self.global_min, self.global_max)
+                    x_gt_n = (x_gt_n - 1.) * 0.5
 
                     # 모델 출력
                     loss_tr, _, _, trend_out = self.model_trend(data_trend_n, index=None, target=data_trend_n, out_result=True)
                     loss_se, _, _, season_out = self.model_season(data_season_n, index=None, target=data_season_n, out_result=True)
 
                     # Fusion 출력 및 loss
-                    alpha = torch.sigmoid(self.fusion_alpha)  # (1,1,C)
-                    fused_out = alpha * trend_out + (1 - alpha) * season_out
+                    # alpha = torch.sigmoid(self.fusion_alpha)  # (1,1,C)
+                    # fused_out = alpha * trend_out + (1 - alpha) * season_out
+                    fused_out = trend_out + season_out + self.fusion_mlp(trend_out, season_out)
                     loss_fuse = F.mse_loss(fused_out, x_gt_n)
 
                     def batch_var(x):
@@ -180,13 +203,14 @@ class Trainer(object):
                     total_loss = loss_tr + loss_se + lambda_fuse * loss_fuse + lambda_var * l_var
                     (total_loss / self.gradient_accumulate_every).backward()
 
+                    total_loss_total += total_loss.item()
                     total_loss_tr += loss_tr.item()
                     total_loss_se += loss_se.item()
                     total_loss_fuse += loss_fuse.item()
                     total_loss_lvar += l_var.item()
 
                 pbar.set_description(
-                    f'loss/ tr: {total_loss_tr:.4f}, se: {total_loss_se:.4f}, fuse: {total_loss_fuse:.4f}, var: {total_loss_lvar:.4f}'
+                    f'loss/ total: {total_loss_total:.4f}, tr: {total_loss_tr:.4f}, se: {total_loss_se:.4f}, fuse: {total_loss_fuse:.4f}, var: {total_loss_lvar:.4f}'
                 )
 
                 # 옵티마 업데이트
@@ -224,8 +248,13 @@ class Trainer(object):
             self.logger.log_info('Training done, time: {:.2f}'.format(time.time() - tic))
 
     def _apply_fusion(self, trends, seasons):
-        fa = torch.sigmoid(self.fusion_alpha).detach().cpu().numpy()  # (1,1,C)
-        return fa * trends + (1.0 - fa) * seasons
+        # fa = torch.sigmoid(self.fusion_alpha).detach().cpu().numpy()  # (1,1,C)
+        # return fa * trends + (1.0 - fa) * seasons
+        if isinstance(trends, np.ndarray):
+            mlp = self.fusion_mlp(torch.from_numpy(trends).to(self.device, dtype=self.fusion_alpha.dtype), torch.from_numpy(seasons).to(self.device, dtype=self.fusion_alpha.dtype)).detach().cpu().numpy()
+        else:
+            mlp = self.fusion_mlp(trends, seasons)
+        return trends + seasons + mlp
 
     def _denorm_feat(self, z):  # [PATCH]
         # z: np.ndarray (N, L, C) in [-1, 1] space
@@ -237,7 +266,8 @@ class Trainer(object):
         if self.logger is not None: tic = time.time(); self.logger.log_info('Begin to sample...')
         trends, seasons = np.empty([0, shape[0], shape[1]]), np.empty([0, shape[0], shape[1]])
         bs_num = 40
-        for _ in range(num):
+        for i in range(num):
+            print(f"{i}-th sampling loop: ")
             season = self.ema_se.ema_model.generate_mts(batch_size=bs_num, model_kwargs=model_kwargs, cond_fn=cond_fn)
             trend  = self.ema_tr.ema_model.generate_mts(batch_size=bs_num, model_kwargs=model_kwargs, cond_fn=cond_fn)
 
@@ -245,9 +275,9 @@ class Trainer(object):
             se = season.detach().cpu().numpy()
 
             # [NEW] 작은 지터(coverage ↑)
-            jitter = 0.2
-            tr = tr + jitter * np.random.randn(*tr.shape)
-            se = se + jitter * np.random.randn(*se.shape)
+            # jitter = 0.2
+            # tr = tr + jitter * np.random.randn(*tr.shape)
+            # se = se + jitter * np.random.randn(*se.shape)
 
             trends = np.row_stack([trends, tr])
             seasons= np.row_stack([seasons, se])

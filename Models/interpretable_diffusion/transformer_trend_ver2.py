@@ -246,12 +246,13 @@ class DecoderBlock(nn.Module):
             SwiGLU(n_embd, hidden),
             nn.Dropout(resid_pdrop),
         )
+        self.proj = nn.Conv1d(n_channel, n_channel, 1)
         self.linear = nn.Linear(n_embd, n_feat)
         self.res_scale1 = nn.Parameter(torch.ones(1) * 1e-3)  # [UPD]
         self.res_scale2 = nn.Parameter(torch.ones(1) * 1e-3)  # [UPD]
         self.res_scale3 = nn.Parameter(torch.ones(1) * 1e-3)  # [UPD] mainblock residual
 
-        self.mainblock = TrendBlock(n_embd, n_embd, n_embd, n_embd, act=nn.GELU())
+        self.mainblock = TrendBlock(n_embd, n_embd, n_embd, n_feat, act=nn.GELU())
 
     def forward(self, x, encoder_output, timestep, mask=None, label_emb=None, index_emb=None):
 
@@ -266,17 +267,18 @@ class DecoderBlock(nn.Module):
         a, _ = self.attn2(self.ln1_1(x, timestep, label_emb), encoder_output, mask=mask)  # [UPD]
         x = x + self.res_scale2 * a  # [UPD: LayerScale]
 
+        x1 = self.proj(x)
         # main block (trend/fourier) + residual  # [UPD]
-        x_transposed = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
+        x_transposed = x1.transpose(1, 2)  # (B, T, C) -> (B, C, T)
         h_transposed = self.mainblock(x_transposed)
-        h = h_transposed.transpose(1, 2)  # Restore as (B, T, C)
+        trend = h_transposed.transpose(1, 2)  # Restore as (B, T, C)
 
-        x = x + self.res_scale3 * h  # [UPD: residual on main block]
+        # x = x + self.res_scale3 * h  # [UPD: residual on main block]
 
-        x = self.mlp(self.ln2(x))  # [UPD: SwiGLU]
+        x = x + self.mlp(self.ln2(x))  # [UPD: SwiGLU]
 
         m = torch.mean(x, dim=1, keepdim=True)
-        return x - m, self.linear(m)
+        return x - m, self.linear(m), trend
 
 
 class Decoder(nn.Module):
@@ -313,13 +315,15 @@ class Decoder(nn.Module):
     def forward(self, x, t, enc, padding_masks=None, label_emb=None, index_emb=None):
         b, c, _ = x.shape
         mean = []
+        trend = torch.zeros((b, c, self.n_feat), device=x.device)
         for block_idx in range(len(self.blocks)):
-            x, residual_mean = \
+            x, residual_mean, residual_trend = \
                 self.blocks[block_idx](x, enc, t, mask=padding_masks, label_emb=label_emb, index_emb=index_emb)
+            trend += residual_trend
             mean.append(residual_mean)
 
         mean = torch.cat(mean, dim=1)
-        return x, mean
+        return x, mean, trend
 
 
 class TransformerT(nn.Module):
@@ -379,10 +383,12 @@ class TransformerT(nn.Module):
         enc_cond = self.final_encoder_norm(enc_cond)
 
         inp_dec = self.pos_dec(emb)
-        output, mean = self.decoder(inp_dec, t, enc_cond, index_emb=index_emb, padding_masks=padding_masks)
+        output, mean, trend = self.decoder(inp_dec, t, enc_cond, index_emb=index_emb, padding_masks=padding_masks)
 
         res = self.inverse(output)
+        res_m = torch.mean(res, dim=1, keepdim=True)
+        trend = self.combine(mean) + res_m + trend
 
-        res = self.out_affine(res)
+        # out = self.out_affine(trend)
 
-        return res
+        return trend
